@@ -1,25 +1,28 @@
 import { useSyncExternalStore } from 'react'
 import { METRICS, ROOMS } from './rooms.js'
-import { createSimulator } from './simulator.js'
 import { createLevelTracker, newSession, saveSession, timeAt } from './sessions.js'
 
-// One feed for the whole app. Readings arrive every second from the moment
-// the app opens; the last few minutes are kept for the live charts, and
-// Start recording also captures them into a session. Arrays are filled in
-// place; `version` changes on every tick so React knows to redraw.
+// Live Raspberry Pi sensor feed. Polls the Aeris backend every second for real
+// readings from the Pi (MQ-131 ozone + MQ-135 CO2-equivalent), hydrates the
+// live 5-minute preview chart from server history, and captures readings into
+// local recordings when the user presses Record.
 
-export const SPEEDS = [1, 10, 60]
+export const API_BASE = (
+  import.meta.env.VITE_API_URL || 'https://aeris-api-production-86d28d1f.up.railway.app'
+).replace(/\/$/, '')
+
 export const MAX_SECONDS = 2 * 60 * 60
 export const PREVIEW_SECONDS = 300
-const TICK_MS = 250
-const MAX_CATCH_UP = 3600
+const POLL_MS = 1000
 
 let state = {
   status: 'idle',
   latest: {},
   preview: null,
   session: null,
-  speed: 1,
+  piOnline: false,
+  lastSeenMs: null,
+  apiError: null,
   saved: null,
   stoppedAtLimit: false,
   version: 0,
@@ -27,44 +30,62 @@ let state = {
 
 const listeners = new Set()
 let timer = null
-let sim = null
 let track = null
-let clock = 0
-let bootedAt = 0
-let anchor = { wall: 0, sim: 0 }
+let inFlight = false
 
 function set(patch) {
   state = { ...state, ...patch, version: state.version + 1 }
   for (const l of listeners) l()
 }
 
-function simTarget() {
-  return anchor.sim + (performance.now() - anchor.wall) / 1000 * state.speed
-}
+function buildPreviewFromHistory(roomsPayload) {
+  const preview = newSession()
+  let minTs = Infinity
+  let maxTs = -Infinity
 
-function nowMs() {
-  return bootedAt + clock * 1000
-}
-
-function pushPreview(preview, readings) {
-  const full = preview.length >= PREVIEW_SECONDS
   for (const r of ROOMS) {
-    for (const m of METRICS) {
-      const values = preview.rooms[r.id][m.key]
-      values.push(readings[r.id] ? readings[r.id][m.key] : null)
-      if (full) values.shift()
+    const history = roomsPayload?.[r.id]?.history || []
+    for (const item of history) {
+      if (item.ts_ms < minTs) minTs = item.ts_ms
+      if (item.ts_ms > maxTs) maxTs = item.ts_ms
     }
   }
-  if (full) preview.startedAt += 1000
-  else preview.length++
+
+  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
+    preview.startedAt = Date.now()
+    return preview
+  }
+
+  const endSec = Math.floor(maxTs / 1000)
+  const startSec = Math.max(Math.floor(minTs / 1000), endSec - PREVIEW_SECONDS + 1)
+  const length = Math.max(1, endSec - startSec + 1)
+
+  preview.startedAt = startSec * 1000
+  preview.length = length
+
+  for (const r of ROOMS) {
+    for (const m of METRICS) {
+      preview.rooms[r.id][m.key] = new Array(length).fill(null)
+    }
+    const history = roomsPayload?.[r.id]?.history || []
+    for (const item of history) {
+      const idx = Math.floor(item.ts_ms / 1000) - startSec
+      if (idx < 0 || idx >= length) continue
+      for (const m of METRICS) {
+        if (item[m.key] != null) preview.rooms[r.id][m.key][idx] = item[m.key]
+      }
+    }
+  }
+
+  return preview
 }
 
-function pushSession(session, readings) {
+function pushSession(session, latestByRoom) {
   const i = session.length
   for (const r of ROOMS) {
-    const reading = readings[r.id]
+    const reading = latestByRoom[r.id]
     for (const m of METRICS) {
-      const value = reading ? reading[m.key] : null
+      const value = reading ? reading[m.key] ?? null : null
       session.rooms[r.id][m.key].push(value)
       const event = track(r.id, m, value, i)
       if (event) session.events.push(event)
@@ -73,45 +94,65 @@ function pushSession(session, readings) {
   session.length = i + 1
 }
 
-function sample() {
-  const readings = sim.step(1)
-  clock++
-  for (const r of ROOMS) if (readings[r.id]) state.latest[r.id] = readings[r.id]
-  pushPreview(state.preview, readings)
-  if (state.status === 'recording') pushSession(state.session, readings)
-}
+async function poll() {
+  if (inFlight) return
+  inFlight = true
+  try {
+    const res = await fetch(`${API_BASE}/api/live/latest?window=${PREVIEW_SECONDS}`, {
+      cache: 'no-store',
+    })
+    if (!res.ok) throw new Error(`API ${res.status}`)
+    const data = await res.json()
 
-function tick() {
-  const target = Math.min(simTarget(), clock + MAX_CATCH_UP)
-  while (clock < target) {
-    sample()
-    if (state.status === 'recording' && state.session.length >= MAX_SECONDS) {
-      stop(true)
-      return
+    const latest = {}
+    for (const r of ROOMS) {
+      const entry = data.rooms?.[r.id]
+      latest[r.id] = entry?.online && entry?.latest ? entry.latest : null
     }
+
+    const preview = buildPreviewFromHistory(data.rooms)
+
+    if (state.status === 'recording' && state.session) {
+      pushSession(state.session, latest)
+      if (state.session.length >= MAX_SECONDS) {
+        stop(true)
+        return
+      }
+    }
+
+    set({
+      latest,
+      preview,
+      piOnline: Boolean(data.online),
+      lastSeenMs: data.last_seen_ms ?? null,
+      apiError: null,
+    })
+  } catch (err) {
+    set({
+      piOnline: false,
+      apiError: err instanceof Error ? err.message : 'Unable to reach Aeris API',
+    })
+  } finally {
+    inFlight = false
   }
-  set({})
 }
 
 function boot() {
-  sim = createSimulator()
-  clock = 0
-  bootedAt = Date.now()
-  anchor = { wall: performance.now(), sim: 0 }
   const preview = newSession()
-  preview.startedAt = bootedAt
+  preview.startedAt = Date.now()
   state = { ...state, preview }
-  sample()
-  timer = setInterval(tick, TICK_MS)
+  poll()
+  timer = setInterval(poll, POLL_MS)
 }
 
 export function start() {
   if (state.status === 'recording') return
   track = createLevelTracker()
   const session = newSession()
-  session.startedAt = nowMs()
+  session.startedAt = Date.now()
   set({ status: 'recording', session, saved: null, stoppedAtLimit: false })
-  sample()
+  pushSession(session, state.latest)
+  set({})
 }
 
 export function stop(atLimit = false) {
@@ -124,11 +165,6 @@ export function stop(atLimit = false) {
 // Leave a finished recording and go back to the live view.
 export function showLive() {
   if (state.status === 'stopped') set({ status: 'idle', session: null, saved: null })
-}
-
-export function setSpeed(speed) {
-  anchor = { wall: performance.now(), sim: simTarget() }
-  set({ speed })
 }
 
 if (typeof window !== 'undefined') {

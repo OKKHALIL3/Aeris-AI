@@ -66,7 +66,7 @@ export default function RecordingDetail() {
           emoji={METRIC_STYLE[m.key].emoji}
           metric={m}
           session={session}
-          series={[{ label: room, color: METRIC_STYLE[m.key].color, values: session.rooms[room][m.key] }]}
+          series={[{ label: room, color: METRIC_STYLE[m.key].color, values: session.rooms[room]?.[m.key] ?? [] }]}
         />
       ))}
 

@@ -3,7 +3,7 @@ import PhoneShell from '../components/PhoneShell.jsx'
 import BackHeader from '../components/BackHeader.jsx'
 import ChartBlock from '../components/ChartBlock.jsx'
 import { useRecorder } from '../sensors/recorder.js'
-import { METRICS, ROOM_BY_ID } from '../sensors/rooms.js'
+import { METRICS, METRIC_BY_KEY, ROOM_BY_ID } from '../sensors/rooms.js'
 import { METRIC_STYLE, withUnit } from '../sensors/display.js'
 
 const PILL = { idle: 'Live', recording: 'Recording', stopped: 'Saved' }
@@ -17,7 +17,7 @@ export default function RoomDetail() {
 
   const series = session ?? preview
   const reading = latest[roomName]
-  const [temperature, humidity, pressure, ozone, co2] = METRICS
+  const { ozone, co2, temperature, humidity, pressure } = METRIC_BY_KEY
 
   return (
     <PhoneShell>
@@ -38,14 +38,14 @@ export default function RoomDetail() {
         <>
           <div className="env-grid">
             <div className="env-row">
+              <div className="env-card">Ozone (MQ-131) <strong>{withUnit(ozone, reading?.ozone)}</strong></div>
+              <div className="env-card">CO2 (MQ-135) <strong>{withUnit(co2, reading?.co2)}</strong></div>
+            </div>
+            <div className="env-row">
               <div className="env-card">Temperature <strong>{withUnit(temperature, reading?.temperature)}</strong></div>
               <div className="env-card">Humidity <strong>{withUnit(humidity, reading?.humidity)}</strong></div>
             </div>
             <div className="env-card">Pressure <strong>{withUnit(pressure, reading?.pressure)}</strong></div>
-            <div className="env-row">
-              <div className="env-card">Ozone <strong>{withUnit(ozone, reading?.ozone)}</strong></div>
-              <div className="env-card">CO2 <strong>{withUnit(co2, reading?.co2)}</strong></div>
-            </div>
           </div>
 
           {METRICS.map(m => (

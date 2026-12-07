@@ -8,7 +8,7 @@ export function newSession() {
   for (const r of ROOMS) rooms[r.id] = Object.fromEntries(METRICS.map(m => [m.key, []]))
   return {
     id: crypto.randomUUID(),
-    source: 'simulated',
+    source: 'pi',
     startedAt: Date.now(),
     endedAt: null,
     sampleSeconds: 1,
@@ -50,8 +50,9 @@ export function createLevelTracker() {
 
 export function latestReading(session, roomId) {
   const room = session.rooms[roomId]
+  if (!room) return null
   for (let i = session.length - 1; i >= Math.max(0, session.length - 5); i--) {
-    if (room.temperature[i] != null) {
+    if (METRICS.some(m => room[m.key][i] != null)) {
       return Object.fromEntries(METRICS.map(m => [m.key, room[m.key][i]]))
     }
   }
@@ -104,8 +105,8 @@ export function sessionCsv(session) {
     const ts = csvTimestamp(timeAt(session, i))
     for (const r of ROOMS) {
       const room = session.rooms[r.id]
-      if (room.temperature[i] == null) continue
-      lines.push([ts, r.id, ...METRICS.map(m => room[m.key][i])].join(','))
+      if (!room || !METRICS.some(m => room[m.key][i] != null)) continue
+      lines.push([ts, r.id, ...METRICS.map(m => room[m.key][i] ?? '')].join(','))
     }
   }
   return lines.join('\n') + '\n'

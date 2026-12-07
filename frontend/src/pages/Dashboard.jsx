@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import PhoneShell from '../components/PhoneShell.jsx'
 import {
-  SPEEDS, setSpeed, showLive, start, stop, useRecorder,
+  showLive, start, stop, useRecorder,
 } from '../sensors/recorder.js'
 import { downloadCsv, durationSeconds, loadSessions } from '../sensors/sessions.js'
 import { METRICS, METRIC_BY_KEY, ROOMS, levelFor } from '../sensors/rooms.js'
@@ -35,9 +35,13 @@ function history(preview) {
     let up = 0, over = 0
     for (const r of ROOMS) {
       const room = preview.rooms[r.id]
-      if (room.temperature[i] == null) continue
-      up += METRICS.length
-      for (const m of METRICS) if (levelFor(m, room[m.key][i]) !== 'normal') over++
+      if (!room) continue
+      for (const m of METRICS) {
+        const v = room[m.key][i]
+        if (v == null) continue
+        up++
+        if (levelFor(m, v) !== 'normal') over++
+      }
     }
     reporting.push(up)
     alerts.push(over)
@@ -59,7 +63,7 @@ function RecordButton({ status, session }) {
   )
 }
 
-function RecordingStatus({ status, session, speed, saved }) {
+function RecordingStatus({ status, session, saved, piOnline, apiError }) {
   if (status === 'stopped') {
     return (
       <div className="rec-status">
@@ -79,21 +83,15 @@ function RecordingStatus({ status, session, speed, saved }) {
       <p>
         {status === 'recording'
           ? `${formatCount(session.length * SENSOR_COUNT)} readings · ${plural(session.events.length, 'threshold event')}`
-          : 'Live readings. Press Record to keep them.'}
+          : piOnline
+            ? 'Live Raspberry Pi feed. Press Record to save.'
+            : apiError
+              ? `Connecting to sensor server (${apiError})...`
+              : 'Waiting for Raspberry Pi sensor data...'}
       </p>
-      <div className="speed-row" role="radiogroup" aria-label="Speed">
-        {SPEEDS.map(s => (
-          <button
-            key={s}
-            type="button"
-            role="radio"
-            aria-checked={s === speed}
-            className={s === speed ? 'is-active' : undefined}
-            onClick={() => setSpeed(s)}
-          >
-            {s}×
-          </button>
-        ))}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: piOnline ? '#3ddc84' : 'var(--muted)' }}>
+        <span className={`dot ${piOnline ? 'green' : 'yellow'}`}></span>
+        <span>{piOnline ? 'Pi Live' : 'Offline'}</span>
       </div>
     </div>
   )
@@ -204,7 +202,9 @@ export default function Dashboard() {
                   <span style={{ fontSize: '14px', color: 'var(--muted)' }}>→</span>
                 </div>
                 <span className="room-mini-reading">
-                  {reading ? `${withUnit(METRIC_BY_KEY.temperature, reading.temperature)} · ${withUnit(METRIC_BY_KEY.co2, reading.co2)}` : 'Waiting for sensor'}
+                  {reading
+                    ? `O₃ ${withUnit(METRIC_BY_KEY.ozone, reading.ozone)} · CO₂ ${withUnit(METRIC_BY_KEY.co2, reading.co2)}`
+                    : 'Waiting for Raspberry Pi'}
                 </span>
                 <div className="room-dots-field" style={{ marginTop: 'auto' }}>
                   {METRICS.map(m => {

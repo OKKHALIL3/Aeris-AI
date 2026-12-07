@@ -185,6 +185,34 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse((self.app_dir / "readings.db").exists())
         self.assertFalse((self.working_dir / "data.csv").exists())
 
+    def test_live_sensor_ingest_and_latest(self):
+        result = self.run_app("""
+            ingested = client.post('/api/live/ingest', json={
+                'room': 'Upper HS Room',
+                'ozone': 1.05,
+                'co2': 425.0,
+                'raw_mq131': 247.0,
+                'raw_mq135': 53.0,
+            })
+            latest = client.get('/api/live/latest?window=300')
+            print(json.dumps({
+                'ingest_status': ingested.status_code,
+                'ingest': ingested.get_json(),
+                'latest_status': latest.status_code,
+                'latest': latest.get_json(),
+            }))
+        """)
+        self.assertEqual(result["ingest_status"], 200)
+        self.assertTrue(result["ingest"]["ok"])
+        self.assertEqual(result["latest_status"], 200)
+        self.assertTrue(result["latest"]["online"])
+        room = result["latest"]["rooms"]["Upper HS Room"]
+        self.assertTrue(room["online"])
+        self.assertEqual(room["latest"]["ozone"], 1.05)
+        self.assertEqual(room["latest"]["co2"], 425.0)
+        self.assertIsNone(room["latest"]["temperature"])
+        self.assertEqual(len(room["history"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

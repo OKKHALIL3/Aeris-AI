@@ -10,12 +10,12 @@ export const METRIC_STYLE = {
 }
 
 export const ROOM_COLORS = {
-  'Processing Area C': '#60a5fa',
-  'Storage Area B':    '#f472b6',
-  'Floor #01':         '#34d399',
+  'Upper HS Room': '#34d399',
 }
 
-export const SENSOR_COUNT = ROOMS.length * METRICS.length
+// MQ-131 (ozone) + MQ-135 (co2) are currently wired to the Raspberry Pi.
+export const CONNECTED_METRIC_KEYS = ['ozone', 'co2']
+export const SENSOR_COUNT = ROOMS.length * CONNECTED_METRIC_KEYS.length
 
 export const DOT_FOR_LEVEL = { normal: 'green', warning: 'yellow', danger: 'red' }
 

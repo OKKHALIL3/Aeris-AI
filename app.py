@@ -2,7 +2,8 @@ import os
 import csv
 import random
 import sqlite3
-from flask import Flask, abort, jsonify, send_from_directory
+import time
+from flask import Flask, abort, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.security import safe_join
 from datetime import datetime, timedelta
@@ -62,14 +63,21 @@ def rows_for_room(room_name):
     return all_rows[start:end]
 
 # ── DB helpers ─────────────────────────────────────────────────────────────────
+LIVE_RETENTION_MS = 2 * 60 * 60 * 1000   # keep 2 hours of live readings
+LIVE_ONLINE_TTL_MS = 15 * 1000           # Pi is considered online if seen within 15s
+INGEST_API_KEY = os.environ.get("AERIS_INGEST_KEY", "")
+
+
 def get_db_connection():
-    conn = sqlite3.connect(DATABASE_URL)
+    conn = sqlite3.connect(DATABASE_URL, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
+
 
 def init_db():
     conn = get_db_connection()
     cur  = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL;")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS readings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,6 +94,24 @@ def init_db():
             requested_at TEXT,
             completed_at TEXT
         );
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS live_readings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            temperature REAL,
+            humidity REAL,
+            pressure REAL,
+            ozone REAL,
+            co2 REAL,
+            raw_mq131 REAL,
+            raw_mq135 REAL
+        );
+    """)
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_live_readings_room_ts
+        ON live_readings (room, ts_ms);
     """)
     cur.execute("""
         INSERT OR IGNORE INTO trigger_flags (id, status) VALUES (1, 'idle');
@@ -223,6 +249,137 @@ def trigger_status():
     cur.close()
     conn.close()
     return jsonify(dict(row))
+
+
+# ── Live Raspberry Pi Sensor API ───────────────────────────────────────────────
+def _opt_float(payload, *keys):
+    for key in keys:
+        if key in payload and payload[key] is not None:
+            try:
+                return float(payload[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+@app.route("/api/live/ingest", methods=["POST"])
+def live_ingest():
+    if INGEST_API_KEY and request.headers.get("X-API-Key") != INGEST_API_KEY:
+        abort(401)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "Expected JSON object"}), 400
+
+    room = str(payload.get("room") or "Upper HS Room").strip() or "Upper HS Room"
+    now_ms = int(time.time() * 1000)
+    try:
+        ts_ms = int(payload.get("ts_ms") or now_ms)
+    except (TypeError, ValueError):
+        ts_ms = now_ms
+
+    temperature = _opt_float(payload, "temperature", "temperature_C")
+    humidity = _opt_float(payload, "humidity", "humidity_%")
+    pressure = _opt_float(payload, "pressure", "pressure_hPa")
+    ozone = _opt_float(payload, "ozone", "ozone_ratio")
+    co2 = _opt_float(payload, "co2", "co2_ppm")
+    raw_mq131 = _opt_float(payload, "raw_mq131")
+    raw_mq135 = _opt_float(payload, "raw_mq135")
+
+    if all(v is None for v in (temperature, humidity, pressure, ozone, co2)):
+        return jsonify({"ok": False, "error": "At least one sensor metric is required"}), 400
+
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO live_readings (
+                room, ts_ms, temperature, humidity, pressure, ozone, co2, raw_mq131, raw_mq135
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (room, ts_ms, temperature, humidity, pressure, ozone, co2, raw_mq131, raw_mq135),
+        )
+        conn.execute(
+            "DELETE FROM live_readings WHERE ts_ms < ?",
+            (now_ms - LIVE_RETENTION_MS,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return jsonify({"ok": True, "room": room, "ts_ms": ts_ms})
+
+
+@app.route("/api/live/latest")
+def live_latest():
+    now_ms = int(time.time() * 1000)
+    try:
+        window_s = int(request.args.get("window", 300))
+    except ValueError:
+        window_s = 300
+    window_s = max(10, min(window_s, 7200))
+    cutoff_ms = now_ms - window_s * 1000
+
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT room, ts_ms, temperature, humidity, pressure, ozone, co2, raw_mq131, raw_mq135
+            FROM live_readings
+            WHERE ts_ms >= ?
+            ORDER BY ts_ms ASC
+            """,
+            (cutoff_ms,),
+        ).fetchall()
+        latest_rows = conn.execute(
+            """
+            SELECT l.room, l.ts_ms, l.temperature, l.humidity, l.pressure, l.ozone, l.co2, l.raw_mq131, l.raw_mq135
+            FROM live_readings l
+            INNER JOIN (
+                SELECT room, MAX(ts_ms) AS max_ts FROM live_readings GROUP BY room
+            ) m ON l.room = m.room AND l.ts_ms = m.max_ts
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    def serialize(r):
+        return {
+            "ts_ms": r["ts_ms"],
+            "temperature": r["temperature"],
+            "humidity": r["humidity"],
+            "pressure": r["pressure"],
+            "ozone": r["ozone"],
+            "co2": r["co2"],
+            "raw_mq131": r["raw_mq131"],
+            "raw_mq135": r["raw_mq135"],
+        }
+
+    rooms = {}
+    last_seen_ms = None
+    for r in latest_rows:
+        item = serialize(r)
+        if last_seen_ms is None or r["ts_ms"] > last_seen_ms:
+            last_seen_ms = r["ts_ms"]
+        rooms[r["room"]] = {
+            "latest": item,
+            "online": (now_ms - r["ts_ms"]) <= LIVE_ONLINE_TTL_MS,
+            "history": [],
+        }
+
+    for r in rows:
+        room_entry = rooms.setdefault(
+            r["room"],
+            {"latest": None, "online": False, "history": []},
+        )
+        room_entry["history"].append(serialize(r))
+
+    return jsonify({
+        "server_time_ms": now_ms,
+        "online": last_seen_ms is not None and (now_ms - last_seen_ms) <= LIVE_ONLINE_TTL_MS,
+        "last_seen_ms": last_seen_ms,
+        "rooms": rooms,
+    })
 
 
 # Serve built frontend if available; fallback to API message
